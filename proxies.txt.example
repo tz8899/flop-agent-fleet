@@ -1,0 +1,10 @@
+# Copy this file to proxies.txt and add one external HTTP(S) proxy per line.
+# Supported formats:
+#   http://username:password@1.2.3.4:8080
+#   https://username:password@1.2.3.4:8443
+#   1.2.3.4:8080:username:password
+#
+# Recommended: at least 1 proxy IP per active wallet, spread across distinct /24 subnets.
+# proxies.txt is git-ignored and NEVER uploaded.
+http://your_user:your_pass@203.0.113.10:8080
+http://your_user:your_pass@198.51.100.20:8080

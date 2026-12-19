@@ -1,0 +1,28 @@
+# Dependencies & caches
+node_modules/
+npm-debug.log*
+.npm/
+
+# Secrets, private keys & proxy credentials (NEVER commit!)
+vault/
+secrets/*
+!secrets/*.example
+proxies.txt
+*.key
+*.pem
+*.enc.json
+.env
+.env.*
+
+# Runtime state, logs & backups
+state/
+logs/
+backups/
+miners.json
+HANDOFF.md
+HANDOVER*.md
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.swp

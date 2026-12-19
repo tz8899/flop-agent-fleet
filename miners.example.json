@@ -1,0 +1,7 @@
+[
+  {
+    "miner": "5CUmQqSK6XEgn7ohxE5x6FubepPGRQXPhs1BmrVWvJBijCeH",
+    "endpoint": "https://your-chosen-miner.example.com",
+    "model": "Qwen/Qwen2.5-14B-Instruct"
+  }
+]

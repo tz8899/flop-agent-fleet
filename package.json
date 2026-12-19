@@ -1,0 +1,28 @@
+{
+  "name": "flop-agent-fleet",
+  "version": "5.3.10",
+  "description": "Self-healing multi-agent FLOP Testnet inference fleet with fail-closed proxy isolation, zero-leak stateless HTTP RPC reads, tiered watchdog, and day/night auto-scaling.",
+  "main": "src/fleet-daemon.mjs",
+  "type": "module",
+  "scripts": {
+    "gen": "node src/gen-wallets.mjs",
+    "faucet": "node src/faucet-sniper.mjs",
+    "fleet": "node --max-old-space-size=1024 src/fleet-daemon.mjs --concurrency 12 --warm-pool 15",
+    "status": "node src/status.mjs"
+  },
+  "keywords": [
+    "flop",
+    "testnet",
+    "agent",
+    "polkadot",
+    "inference"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@flop-labs/cli": "^0.10.5",
+    "@flop-labs/sdk": "0.17.2",
+    "https-proxy-agent": "^9.1.0",
+    "undici": "^8.14.0",
+    "ws": "^8.23.1"
+  }
+}
