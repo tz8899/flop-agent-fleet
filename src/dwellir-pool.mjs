@@ -10,13 +10,22 @@ let rrCursor = Math.floor(Math.random() * 100);
 const COOL_FILE = path.join(ROOT, 'state', 'dwellir-cool.json');
 const coolUntil = new Map();
 let lastCoolReadMs = 0;
+let lastCoolMtimeMs = 0;
 function syncCoolFromDisk() {
   const now = Date.now();
   if (now - lastCoolReadMs < 4000) return;
   lastCoolReadMs = now;
   try {
+    const st = fs.statSync(COOL_FILE);
     const raw = JSON.parse(fs.readFileSync(COOL_FILE, 'utf8'));
-    for (const [id, ts] of Object.entries(raw || {})) {
+    const entries = Object.entries(raw || {});
+    if (entries.length === 0 && st.mtimeMs !== lastCoolMtimeMs) {
+      coolUntil.clear();
+      lastCoolMtimeMs = st.mtimeMs;
+      return;
+    }
+    lastCoolMtimeMs = st.mtimeMs;
+    for (const [id, ts] of entries) {
       if (Number(ts) > (coolUntil.get(id) || 0)) coolUntil.set(id, Number(ts));
     }
   } catch {}
@@ -24,11 +33,21 @@ function syncCoolFromDisk() {
 function saveCoolToDisk() {
   try {
     const now = Date.now();
-    const out = {};
-    for (const [id, ts] of coolUntil.entries()) if (ts > now) out[id] = ts;
+    const merged = new Map();
+    try {
+      const disk = JSON.parse(fs.readFileSync(COOL_FILE, 'utf8'));
+      for (const [id, ts] of Object.entries(disk || {})) {
+        if (Number(ts) > now) merged.set(id, Number(ts));
+      }
+    } catch {}
+    for (const [id, ts] of coolUntil.entries()) {
+      if (ts > now && ts > (merged.get(id) || 0)) merged.set(id, ts);
+    }
+    const out = Object.fromEntries(merged.entries());
     const tmp = COOL_FILE + '.tmp.' + process.pid;
     fs.writeFileSync(tmp, JSON.stringify(out));
     fs.renameSync(tmp, COOL_FILE);
+    try { lastCoolMtimeMs = fs.statSync(COOL_FILE).mtimeMs; } catch {}
   } catch {}
 }
 
@@ -76,10 +95,33 @@ export function pickDwellirEndpoints(kind = 'wss', count = 2) {
   return avail;
 }
 
-export function coolDwellirEndpoint(id, isQuotaOrAuth = false) {
+function computeDailyCapCoolMs(now = Date.now()) {
+  const d = new Date(now);
+  const nextUtcReset = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 5, 0);
+  const untilUtc = nextUtcReset - now;
+  // Wake right after UTC 00:05 reset; cap at 4h so CET/rolling daily resets are also caught promptly
+  return Math.max(10 * 60_000, Math.min(4 * 3600_000, untilUtc));
+}
+
+export function coolDwellirEndpoint(id, reasonOrBool = false) {
   if (!id) return;
-  const ms = isQuotaOrAuth ? 72 * 3600_000 : 90_000;
-  coolUntil.set(id, Date.now() + ms);
+  const now = Date.now();
+  const rsn = typeof reasonOrBool === 'string' ? reasonOrBool : '';
+  const is429 = /\b429\b|http_429|too many|rate.?limit/i.test(rsn);
+  const isDailyCap = reasonOrBool === true || /\b40[13]\b|http_40[13]|quota|daily|exceeded|cap|exhaust/i.test(rsn);
+  let ms;
+  if (id === 'publicnode') {
+    ms = is429 ? 20_000 : 60_000;
+  } else if (is429 && !/\b40[13]\b|daily|quota/i.test(rsn)) {
+    // Dwellir free plan: >20 RPS returns HTTP 429 -> brief 20-25s retry backoff
+    ms = 20_000 + Math.floor(Math.random() * 5_000);
+  } else if (isDailyCap) {
+    // Dwellir free plan: 100k responses/day resets daily -> cool until UTC 00:05 (max 4h)
+    ms = computeDailyCapCoolMs(now);
+  } else {
+    ms = 90_000;
+  }
+  coolUntil.set(id, now + ms);
   saveCoolToDisk();
 }
 
