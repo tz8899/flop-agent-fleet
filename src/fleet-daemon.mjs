@@ -401,7 +401,7 @@ async function withReadApi(fn, timeoutMs = 45_000) {
       const emsg = redactRpcUrl(err?.message || err);
       const isQuota = /429|401|403|quota|limit/i.test(emsg);
       if (tgt.id) {
-        coolDwellirEndpoint(tgt.id, isQuota);
+        coolDwellirEndpoint(tgt.id, emsg);
       }
       if (sharedReadUrl === tgt.url) {
         sharedReadConsecFails++;
@@ -777,23 +777,27 @@ async function main() {
       if (!fs.existsSync(MINER_QUARANTINE_FILE)) return;
       const raw = JSON.parse(fs.readFileSync(MINER_QUARANTINE_FILE, 'utf8'));
       const now = Date.now();
+      const isLegacyPre541 = Number(raw?.schemaVersion || 0) < 541;
       const entries = raw?.miners || {};
-      let loadedCool = 0, loadedStreak = 0, releasedStars = 0;
+      let loadedCool = 0, loadedStreak = 0, releasedStars = 0, pardonedLegacy = 0;
       for (const [m, rec] of Object.entries(entries)) {
         const ts = Number(rec?.updatedAt || raw?.updatedAtMs || 0);
         if (ts > 0 && now - ts > 12 * 3600_000) continue; // expire stale >12h records
         if (ts > 0) minerLastTouch.set(m, ts);
         const ok = (Number(rec?.ok || 0) > 0 && (ts === 0 || now - ts <= 6 * 3600_000)) ? Math.min(8, Number(rec.ok)) : 0;
+        if (ok > 0) minerRecentOk.set(m, ok);
+        if (isLegacyPre541) {
+          if (Number(rec?.until || 0) > now || Number(rec?.streak || 0) > 0) pardonedLegacy++;
+          continue;
+        }
         const fail = (Number(rec?.fail || 0) > 0 && (ts === 0 || now - ts <= 6 * 3600_000)) ? Math.min(8, Number(rec.fail)) : 0;
         const streak = Number(rec?.streak || 0);
-        if (ok > 0) minerRecentOk.set(m, ok);
         if (fail > 0) minerRecentFail.set(m, fail);
         if (streak > 0) {
           minerFailStreak.set(m, streak);
           loadedStreak++;
         }
         let until = Number(rec?.until || 0);
-        // Retroactively pardon proven star winners (ok>=1, streak<=3) that were over-penalized by v5.3.5
         if (ok >= 1 && streak >= 1 && streak <= 3 && until > now) {
           const cappedUntil = (ts > 0 ? ts : now) + computeStrikeCoolMin(ok, streak) * 60_000;
           if (cappedUntil < until) {
@@ -806,8 +810,8 @@ async function main() {
           loadedCool++;
         }
       }
-      log('QUARANTINE_LOAD', `Restored persistent miner quarantine: activeCool=${loadedCool}, streakTracked=${loadedStreak}, pardonedStars=${releasedStars}`);
-      if (releasedStars > 0) setTimeout(() => saveMinerQuarantine(true), 500);
+      log('QUARANTINE_LOAD', `Restored persistent miner quarantine (v541): activeCool=${loadedCool}, streakTracked=${loadedStreak}, pardonedStars=${releasedStars}, pardonedLegacyRpc60s=${pardonedLegacy}`);
+      if (releasedStars > 0 || isLegacyPre541) setTimeout(() => saveMinerQuarantine(true), 500);
     } catch (e) {
       log('WARN', `Failed loading miner-quarantine.json: ${e.message}`);
     }
@@ -835,7 +839,7 @@ async function main() {
         if (streak <= 0 && until <= now && ok <= 0 && fail <= 0) continue;
         miners[m] = { streak, until: until > now ? until : 0, ok, fail, updatedAt: touch };
       }
-      saveJsonAtomic(MINER_QUARANTINE_FILE, { updatedAt: new Date(now).toISOString(), updatedAtMs: now, miners });
+      saveJsonAtomic(MINER_QUARANTINE_FILE, { schemaVersion: 541, updatedAt: new Date(now).toISOString(), updatedAtMs: now, miners });
     } catch {}
   }
   loadMinerQuarantine();
@@ -844,6 +848,7 @@ async function main() {
   let flopmeshDemoteUntil = 0;
   let rpcBackoffUntil = 0;
   let activeBigDocCanary = 0;
+  let activePrefillPack = 0;
   const BIGDOC_CANARY_SLOTS = Number(process.env.FLOP_BIGDOC_SLOTS || '0');
   let lastNightModeLabel = null;
   const BIGDOC_CANARY_LOG = path.join(ROOT, 'state', 'bigdoc-canary-results.jsonl');
@@ -881,7 +886,7 @@ async function main() {
               signal: AbortSignal.timeout(6_000),
             });
             if (resp.ok) { rr = resp; break; }
-            if (t.id && (resp.status === 429 || resp.status === 401 || resp.status === 403)) coolDwellirEndpoint(t.id, true);
+            if (t.id && (resp.status === 429 || resp.status === 401 || resp.status === 403)) coolDwellirEndpoint(t.id, `http_${resp.status}`);
           } catch {}
         }
         if (!rr) continue;
@@ -1036,8 +1041,9 @@ async function main() {
     saveJsonAtomic(FLEET_STATUS_FILE, {
       updatedAt: new Date().toISOString(),
       pid: process.pid,
-      mode: 'v5.3.10_zero_leak_http_read',
+      mode: 'v5.4.3_long_prefill_4to7',
       quarantinedMiners: [...minerCooldownUntil.values()].filter(ts => ts > Date.now()).length,
+      prefillPackActive: activePrefillPack,
       bigDocCanaryActive: activeBigDocCanary,
       nightTurbo: getDynamicCapacity().turboActive,
       effectiveConcurrency: getDynamicCapacity().concurrency,
@@ -1453,22 +1459,30 @@ async function main() {
     const SMALL_MODEL_TOKEN_RE = /(?:^|[-/_])(?:1\.7b|4b)(?:$|[-/_])/i;
     const healthyMiners = getHealthyMiners();
 
-    // v5.3.0: Capacity-aware highest-rate (snapCap) routing across ALL m01..m70 (skipping full miners, max 1 job/miner first!)
+    // v5.4.0: Capacity-aware big-GPU (>=7000 rate, >=2 free slots) priority routing + Anti-Sybil 4-turn Prefill!
     const scoreMiner = (m) => {
-      const rate = Math.min(14500, m.capRate || 4000);
-      const utilPenalty = m.capUtilPct != null ? Math.max(0.20, 1.15 - (m.capUtilPct / 100)) : 0.65;
-      const queuePenalty = m.capActiveEst != null ? (18 / (18 + m.capActiveEst)) : 0.60;
+      const rate = Math.min(14800, m.capRate || 4000);
+      const freeSl = m.capSlotsFree ?? 2;
+      const rawUtil = m.capUtilPct != null ? Math.max(0.32, 1.12 - (m.capUtilPct / 145)) : 0.70;
+      const utilPenalty = freeSl >= 3 ? Math.max(0.68, rawUtil) : (freeSl >= 2 ? Math.max(0.50, rawUtil) : 0.18);
+      const queuePenalty = m.capActiveEst != null ? (20 / (20 + m.capActiveEst)) : 0.65;
       const wins = minerRecentOk.get(m.miner) || 0;
       const fails = minerRecentFail.get(m.miner) || 0;
       const winBoost = wins > 0 ? (1 + Math.min(0.60, wins * 0.15)) : Math.max(0.55, 1 - fails * 0.15);
-      return rate * utilPenalty * queuePenalty * winBoost;
+      const isBigOrMid14b = /14b|32b/i.test(m.requestedSlug || '');
+      const prefillBoost = (rate >= 7000 && freeSl >= 2 && isBigOrMid14b)
+        ? 2.10
+        : ((rate >= 3800 && freeSl >= 2 && isBigOrMid14b) ? 1.35 : 0.45);
+      return rate * utilPenalty * queuePenalty * winBoost * prefillBoost;
     };
     const pickV5Miner = () => {
-      const pool = healthyMiners.filter(m => !SMALL_MODEL_TOKEN_RE.test(m.requestedSlug || '') && m.capFits !== false && (m.capUtilPct ?? 50) <= 92);
-      if (pool.length === 0) return null;
+      const basePool = healthyMiners.filter(m => !SMALL_MODEL_TOKEN_RE.test(m.requestedSlug || '') && m.capFits !== false && (m.capUtilPct ?? 50) <= 94);
+      if (basePool.length === 0) return null;
+      const roomyPool = basePool.filter(m => (m.capSlotsFree ?? 2) >= 2);
+      const pool = roomyPool.length > 0 ? roomyPool : basePool;
       const idle = pool.filter(m => (activeMinerJobs.get(m.miner) || 0) < 1).sort((a, b) => scoreMiner(b) - scoreMiner(a));
       if (idle.length > 0) {
-        const topK = idle.slice(0, Math.min(8, idle.length));
+        const topK = idle.slice(0, Math.min(6, idle.length));
         return topK[Math.floor(Math.random() * topK.length)];
       }
       // Strict 1-job-per-miner except verified >=12k rate multi-GPU community supernodes at <=55% util
@@ -1483,29 +1497,47 @@ async function main() {
     const estRate = minerCfg.capRate || 4000;
     const isHighRate = estRate >= 4400;
 
-    const targetEscrow = Math.min(maxAvail, 1.350);
+    const targetEscrow = Math.min(maxAvail, Number(randFloat(1.18, 1.58).toFixed(3)));
     const maxFeeStr = '1.50';
     const isSweepStr = '0';
     const maxFlopStr = targetEscrow.toFixed(3);
-    const isBigDocCanary = activeBigDocCanary < BIGDOC_CANARY_SLOTS
+    const isPrefillEligible = process.env.FLOP_DISABLE_PREFILL !== '1'
+      && /14b|32b/i.test(minerCfg.requestedSlug || '')
+      && (minerCfg.capSlotsFree ?? 2) >= 2;
+    const isPrefillBig = isPrefillEligible && estRate >= 7000;
+    const isPrefillMid = isPrefillEligible && !isPrefillBig && estRate >= 3800;
+    const isPrefillPack = isPrefillBig || isPrefillMid;
+    const rRoll = Math.random();
+    const bigPrefillTurns = estRate >= 10000
+      ? (rRoll < 0.15 ? 4 : (rRoll < 0.45 ? 5 : (rRoll < 0.80 ? 6 : 7)))
+      : (rRoll < 0.30 ? 4 : (rRoll < 0.65 ? 5 : (rRoll < 0.90 ? 6 : 7)));
+    const midPrefillTurns = rRoll < 0.40 ? 4 : (rRoll < 0.70 ? 5 : (rRoll < 0.90 ? 6 : 7));
+    const isBigDocCanary = !isPrefillPack
+      && activeBigDocCanary < BIGDOC_CANARY_SLOTS
       && !SMALL_MODEL_TOKEN_RE.test(minerCfg.requestedSlug || '')
       && (estRate >= 7000 || (minerRecentOk.get(minerCfg.miner) || 0) >= 1)
       && (minerCfg.capSlotsFree ?? 3) >= 2;
-    const maxTokens = String(Math.floor(randFloat(38, 52)));
-    const targetBlocks = isBigDocCanary
-      ? (estRate >= 7000 ? '520' : '480')
-      : String(Math.floor(randFloat(isHighRate ? 285 : 245, isHighRate ? 325 : 285)));
-    const maxTurnsStr = isBigDocCanary ? '12' : (isHighRate ? '15' : '13');
-    const turnBudgetStr = isBigDocCanary ? '780' : (isHighRate ? '580' : '500');
-    const workerTimeoutMs = isBigDocCanary ? 1_850_000 : 1_750_000;
+    const maxTokens = isPrefillPack
+      ? String(2 + Math.floor(Math.random() * 23))
+      : String(Math.floor(randFloat(38, 52)));
+    // targetBlocks = '0' tells session-worker to dynamically size to 77%~81.5% of live offer.maxDuration (1200->924..978, 1800->1386..1467)!
+    const targetBlocks = isPrefillPack
+      ? '0'
+      : (isBigDocCanary
+        ? (estRate >= 7000 ? '520' : '480')
+        : String(Math.floor(randFloat(isHighRate ? 285 : 245, isHighRate ? 325 : 285))));
+    const maxTurnsStr = isPrefillBig ? String(bigPrefillTurns) : (isPrefillMid ? String(midPrefillTurns) : (isBigDocCanary ? '12' : (isHighRate ? '15' : '13')));
+    const turnBudgetStr = isPrefillPack ? '1200' : (isBigDocCanary ? '780' : (isHighRate ? '580' : '500'));
+    const workerTimeoutMs = isPrefillPack ? 3_600_000 : (isBigDocCanary ? 1_850_000 : 1_750_000);
     const prompt = pickPrompt();
 
     busyProxyIps.add(px.ip);
     activeSlots.add(w.slot);
     activeMinerJobs.set(minerCfg.miner, (activeMinerJobs.get(minerCfg.miner) || 0) + 1);
+    if (isPrefillPack) activePrefillPack++;
     if (isBigDocCanary) activeBigDocCanary++;
     const epShort = minerCfg.endpoint.replace(/^https?:\/\//, '');
-    const modeTag = isBigDocCanary ? 'v5.3.8[FAT12_CANARY]' : `v5.3${isHighRate ? '[HI]' : ''}`;
+    const modeTag = isPrefillPack ? `v5.4[PREFILL${maxTurnsStr}]` : (isBigDocCanary ? 'v5.3.8[FAT12_CANARY]' : `v5.3${isHighRate ? '[HI]' : ''}`);
     log('SPEND_START', `${w.slot} (${freeFlop.toFixed(3)} FLOP) -> ${modeTag} rate=${estRate} free=${minerCfg.capSlotsFree ?? '?'}sl (blk=${targetBlocks}, mt=${maxTurnsStr}, tok=${maxTokens}) via ${px.subnet24} -> ${epShort} (${minerCfg.requestedSlug})`, { active: Math.max(0, activeSlots.size - refillInFlight - reclaimInFlight) });
 
     (async () => {
@@ -1528,7 +1560,9 @@ async function main() {
           '--prompt', prompt,
           '--expected-spec', String(latestSync.chainSpecVersion || ''),
         ];
-        if (isBigDocCanary) {
+        if (isPrefillPack) {
+          workerArgs.push('--prefill-pack', '1');
+        } else if (isBigDocCanary) {
           workerArgs.push('--big-doc', '1', '--first-sec', '65', '--step-sec', '16', '--max-ctx-sec', '130', '--zero-debt-pace-ms', '3000');
         }
         const res = await runWorker(workerArgs, px._proxyUrl, workerTimeoutMs);
@@ -1575,11 +1609,12 @@ async function main() {
             slotBackoffUntil.set(w.slot, Date.now() + 12_000);
           }
           const gnM = (Number(addGn) / 1e6).toFixed(3);
-          log('SPEND_OK', `${isBigDocCanary ? '[BIGDOC_CANARY] ' : ''}${w.slot} SETTLED! +${gnM}M G_n (${res.turnsCompleted || 1}t, eq=${res.fixedEquivFlop || '0'}) | +${res.voucherGainFlop} Voucher (tot=${res.postVoucherFlop}) | spent=${res.totalSpentFlop} | rem=${res.postFreeFlop} | ${res.elapsedSec}s`, {
+          log('SPEND_OK', `${isPrefillPack ? `[PREFILL${res.turnsCompleted || maxTurnsStr}] ` : (isBigDocCanary ? '[BIGDOC_CANARY] ' : '')}${w.slot} SETTLED! +${gnM}M G_n (${res.turnsCompleted || 1}t, eq=${res.fixedEquivFlop || '0'}) | +${res.voucherGainFlop} Voucher (tot=${res.postVoucherFlop}) | spent=${res.totalSpentFlop} | rem=${res.postFreeFlop} | ${res.elapsedSec}s`, {
             ep: epShort,
             slug: minerCfg.requestedSlug,
             cap: res.capPerBlock,
             ch: res.channelId?.slice(0, 16),
+            prefill: isPrefillPack,
             bigDoc: isBigDocCanary,
           });
           if (isBigDocCanary) {
@@ -1593,9 +1628,12 @@ async function main() {
           } else if (/CHAIN_GAS_SPIKE/.test(String(res.error || ''))) {
             latestSync.chainGasSpike = true;
             log('GAS_SPIKE_GUARD', `Blocked tx on ${w.slot} (0 FLOP burned): ${res.error}`);
-          } else if (/Unexpected server response: (?:403|50[234])|non-101 status code|RPC connect timed out|WebSocket is not connected/i.test(String(res.error || ''))) {
-            // Public RPC 503/overload: ZERO miner cooldown & ZERO proxy penalty; polite global backoff prevents CPU/WSS storm!
-            rpcBackoffUntil = Math.max(rpcBackoffUntil, Date.now() + Math.floor(randFloat(8_000, 14_000)));
+          } else if (/computeChannel\.OfferExpired/i.test(String(res.error || ''))) {
+            // Standing offer race expired before inclusion: zero miner cooldown, instant slot retry
+            slotBackoffUntil.set(w.slot, Date.now() + 3_500);
+          } else if (/Unexpected server response: (?:403|429|50[234])|non-101 status code|RPC connect timed out|WebSocket is not connected|No response received from RPC endpoint|disconnected from wss?:|read RPC total timeout/i.test(String(res.error || ''))) {
+            // RPC endpoint hiccup / 60s idle WSS timeout: ZERO miner cooldown & ZERO proxy penalty!
+            rpcBackoffUntil = Math.max(rpcBackoffUntil, Date.now() + Math.floor(randFloat(5_000, 10_000)));
           } else if (isProxyTransportError(res.error)) {
             recordProxyFailure(px.ip, res.error);
           } else if (/MINER_NO_CAPACITY|MINER_MIN_ESCROW|miner_offer_probe_failed|miner_preflight_not_ready|miner_preflight_http_\d+|miner_busy|at its active/i.test(String(res.error || ''))) {
@@ -1634,8 +1672,8 @@ async function main() {
           }
           const errStr = String(res.error || '');
           const isGasAbort = /CHAIN_GAS_SPIKE/.test(errStr);
-          const isRpc503 = /Unexpected server response: (?:403|50[234])|non-101 status code|RPC connect timed out|WebSocket is not connected/i.test(errStr);
-          const isZeroGasFull = /MINER_NO_CAPACITY|MINER_MIN_ESCROW|miner_offer_probe_failed/i.test(errStr);
+          const isRpc503 = /Unexpected server response: (?:403|429|50[234])|non-101 status code|RPC connect timed out|WebSocket is not connected|No response received from RPC endpoint|disconnected from wss?:|read RPC total timeout/i.test(errStr);
+          const isZeroGasFull = /MINER_NO_CAPACITY|MINER_MIN_ESCROW|miner_offer_probe_failed|computeChannel\.OfferExpired/i.test(errStr);
           const isMinerBusy = /miner_preflight_not_ready|miner_preflight_http_50[234]/i.test(errStr);
           slotBackoffUntil.set(w.slot, Date.now() + (isZeroGasFull ? 3_500 : (isMinerBusy ? 10_000 : (isRpc503 ? 16_000 : (isGasAbort ? 25_000 : 120_000)))));
           if (!isGasAbort && !isZeroGasFull) log('SPEND_ERR', `${isBigDocCanary ? '[BIGDOC_CANARY] ' : ''}${w.slot} failed on ${epShort}: ${res.error}`);
@@ -1647,6 +1685,7 @@ async function main() {
         busyProxyIps.delete(px.ip);
         activeSlots.delete(w.slot);
         activeMinerJobs.set(minerCfg.miner, Math.max(0, (activeMinerJobs.get(minerCfg.miner) || 1) - 1));
+        if (isPrefillPack) activePrefillPack = Math.max(0, activePrefillPack - 1);
         if (isBigDocCanary) activeBigDocCanary = Math.max(0, activeBigDocCanary - 1);
         writeStatus();
       }
