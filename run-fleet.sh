@@ -6,8 +6,8 @@ cd "$SCRIPT_DIR"
 mkdir -p logs state state/v8-compile-cache
 export NODE_COMPILE_CACHE="${SCRIPT_DIR}/state/v8-compile-cache"
 
-CONC="${FLEET_CONCURRENCY:-12}"
-WARM_POOL="${FLEET_WARM_POOL:-15}"
+CONC="${FLEET_CONCURRENCY:-15}"
+WARM_POOL="${FLEET_WARM_POOL:-18}"
 
 upgrade_sdk_if_newer() {
   local cur latest

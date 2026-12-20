@@ -626,11 +626,11 @@ async function executeJob(argv, proxyUrl) {
         throw new Error(`MINER_MIN_ESCROW_${formatPlanck(minReq)}_EXCEEDS_${maxFlopStr}`);
       }
       if (!isSweep) {
-        // v5.4.2 Anti-Sybil wide random escrow: max(minReq, 0.30 FLOP) + random(0.060..0.780 FLOP) with 6-decimal organic tail
-        // Unused escrow is 100% refunded on cooperative close -> zero extra FLOP cost, no fixed 0.26/0.40/1.35 fingerprints!
-        const minFloorPlanck = 300_000_000_000_000_000n;
+        // v5.4.4 Lean Anti-Sybil escrow: SDK closeCooperative co-signs payable = escrow (0 refund),
+        // so add tight +0.012..0.068 FLOP 6-decimal organic jitter above max(minReq, 0.29 FLOP)!
+        const minFloorPlanck = 290_000_000_000_000_000n;
         const baseReq = minReq > minFloorPlanck ? minReq : minFloorPlanck;
-        const jitterMicro = Math.floor((0.060 + Math.random() * 0.720) * 1_000_000);
+        const jitterMicro = Math.floor((0.012 + Math.random() * 0.056) * 1_000_000);
         const jitterPlanck = BigInt(jitterMicro) * 1_000_000_000_000n;
         const sized = baseReq + jitterPlanck;
         maxFlopPlanck = sized < budgetMaxPlanck ? sized : budgetMaxPlanck;
@@ -691,6 +691,10 @@ async function executeJob(argv, proxyUrl) {
     } else {
       if (!await rt.minerCalibrated()) {
         throw new Error('miner_not_calibrated');
+      }
+      if (!isSweep) {
+        const foPlanck = BigInt(Math.floor((0.480 + Math.random() * 0.140) * 1_000_000)) * 1_000_000_000_000n;
+        if (foPlanck < maxFlopPlanck) maxFlopPlanck = foPlanck;
       }
       const nonce = BigInt('0x' + crypto.randomBytes(8).toString('hex'));
       const preparedBytes = channelIdV1(rt.genesisHash, decodeAddress(rt.agentAddress), decodeAddress(miner), nonce);
@@ -948,7 +952,7 @@ async function executeJob(argv, proxyUrl) {
           );
           const tailLen = Math.max(384, targetTurnDigits - sharedPrefix.length);
           const turnTail = randomDigitStream(tailLen);
-          const promptBody = `TelemetryAudit[${slot.toUpperCase()}-${sessionRef}-S${t}]:\n${sharedPrefix}${turnTail}\nChecksum digit:`;
+          const promptBody = `TelemetryAudit[${slot.toUpperCase()}-${sessionRef}]:\n${sharedPrefix}\nSegment-S${t}:${turnTail}\nChecksum digit:`;
           const reqToks = 2 + Math.floor(Math.random() * 23); // max_tokens: 2..24 organic & fast
 
           try {

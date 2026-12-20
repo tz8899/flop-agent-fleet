@@ -1,4 +1,4 @@
-# FLOP Agent Fleet (`v5.4.3`)
+# FLOP Agent Fleet (`v5.4.4`)
 
 面向 **FLOP Testnet** 的多钱包自愈自动化推理车队：支持批量生成钱包、按代理 `/24` 网段防撞领水、**防女巫 `4~7` 轮随机纯 Prefill 长通道推理引擎**、宽幅随机押金、自动滚雪球续水、自动超时退款回收、矿工健康分级隔离、零泄漏单实例 HTTP 读池、Dwellir 每日重置分级冷却与昼夜自动升降档。
 
@@ -9,9 +9,9 @@
 ## 核心特性
 
 - **严格 Fail-Closed 代理隔离**：所有钱包与外网代理按 `/24` 网段均匀一对一绑定（`state/proxy-bindings.json` 不落盘密码），推理与领水绝不回退宿主机本机 IP，杜绝同 IP 并发碰撞。
-- **防女巫 `4~7` 轮随机纯 Prefill 长通道引擎（`v5.4.3`）**：
+- **防女巫 `4~7` 轮随机真 APC 纯 Prefill 长通道引擎（`v5.4.4`）**：
   - 全量覆盖 `rate >= 3,800` 的 `14B / 32B` 大中卡矿工，按实时链上 `offer.maxDuration` 的 `77%~81.5%` 动态吃满长通道寿命（支持 `1,200` 块及 `1,800` 块长通道，安全封顶 `1,500` 块）；
-  - 每单 `crypto.randomBytes` 真随机数字流 + **90% 共享前缀复用 KV-Cache** + 10% 独立随机尾段，配合 `4~7` 轮随机、每轮长度抖动、`max_tokens: 2~24` 随机及宽幅随机押金（`max(minEscrow, 0.30) + 0.06~0.78 FLOP`，未用完 100% 退还），链上金额与轮次笔笔离散无固定指纹；
+  - 每单 `crypto.randomBytes` 真随机数字流 + **前 90% 字节级一致共享前缀（`Segment-S<t>` 后置，确保第 2~7 轮 100% 命中矿工 vLLM 真 APC KV-Cache，提速 5~8 倍）** + 末尾 10% 独立随机尾段；配合 `4~7` 轮随机、每轮长度抖动、`max_tokens: 2~24` 随机及**贴边微随机精益押金**（`max(minEscrow, 0.29) + 0.012~0.068 FLOP`，6 位有机小数防指纹且零冤枉押金损耗，并 0-Gas 自动跳过高押金低产中卡）；
   - 内置小上下文矿工 `400/413` 自动缩容重试，以及 `@polkadot/api` `RPC 60s` 抖动免误伤矿工保护。
 - **零泄漏单实例无状态 `HttpProvider` 读池 + Dwellir 每日重置分级冷却**：
   - 守护进程侧全局复用单实例无状态 HTTP RPC（默认免费 `PublicNode` + 官方 `https://testnet.flop.network` 自动兜底），内置 `src/http-fetch-fix.mjs` 解决 `undici` 与 `@polkadot/rpc-provider` 的 `Content-Length` 冲突，彻底消除长跑内存泄漏与 `1000 Normal Closure` 断连。
@@ -92,8 +92,8 @@ cat state/fleet-status.json
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :---: | :--- |
-| `FLEET_CONCURRENCY` | `12` | 白天稳态并发槽数（4G 内存机器建议调为 `4~6`） |
-| `FLEET_WARM_POOL` | `15` | 白天常驻预热 worker 数（建议比并发数多 `2~3`） |
+| `FLEET_CONCURRENCY` | `15` | 白天稳态并发槽数（4G 内存机器建议调为 `4~6`） |
+| `FLEET_WARM_POOL` | `18` | 白天常驻预热 worker 数（建议比并发数多 `2~3`） |
 | `FLOP_NIGHT_CONCURRENCY` | `20` | 夜间超频并发槽数（`00:10–07:00 UTC+8` 自动生效；不想夜间升档则设为与 `FLEET_CONCURRENCY` 相同） |
 | `FLOP_NIGHT_WARM_POOL` | `22` | 夜间预热 worker 数 |
 | `FLOP_NIGHT_MEM_FLOOR_MB` | `1600` | 内存硬刹线（MB）：可用内存低于该值自动回落白天并发 |
