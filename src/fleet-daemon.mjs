@@ -520,8 +520,8 @@ const warmWorkers = [];
 const pendingWorkerJobs = [];
 let bootingWarmWorkers = 0;
 let nextWarmJobId = 1;
-const BASE_CONCURRENCY = Number(argVal('concurrency', '12'));
-const BASE_WARM_POOL_SIZE = Math.max(2, Number(argVal('warm-pool', String(Math.max(10, BASE_CONCURRENCY + 5)))));
+const BASE_CONCURRENCY = Number(argVal('concurrency', '15'));
+const BASE_WARM_POOL_SIZE = Math.max(2, Number(argVal('warm-pool', String(Math.max(10, BASE_CONCURRENCY + 3)))));
 const NIGHT_CONCURRENCY = Math.max(BASE_CONCURRENCY, Number(process.env.FLOP_NIGHT_CONCURRENCY || '20'));
 const NIGHT_WARM_POOL_SIZE = Math.max(BASE_WARM_POOL_SIZE, Number(process.env.FLOP_NIGHT_WARM_POOL || '22'));
 const NIGHT_MEM_FLOOR_MB = Number(process.env.FLOP_NIGHT_MEM_FLOOR_MB || '1600');
@@ -710,7 +710,7 @@ function isProxyTransportError(errMsg) {
 
 async function main() {
   await cryptoWaitReady();
-  const concurrency = Number(argVal('concurrency', '12'));
+  const concurrency = Number(argVal('concurrency', '15'));
   const refillConcurrency = Number(argVal('refill-concurrency', '16'));
   const kr = new Keyring({ type: 'ed25519', ss58Format: 42 });
   const vault = loadJson(VAULT_FILE, { wallets: [] });
@@ -1041,7 +1041,7 @@ async function main() {
     saveJsonAtomic(FLEET_STATUS_FILE, {
       updatedAt: new Date().toISOString(),
       pid: process.pid,
-      mode: 'v5.4.3_long_prefill_4to7',
+      mode: 'v5.4.4_true_apc_lean15',
       quarantinedMiners: [...minerCooldownUntil.values()].filter(ts => ts > Date.now()).length,
       prefillPackActive: activePrefillPack,
       bigDocCanaryActive: activeBigDocCanary,
@@ -1497,7 +1497,8 @@ async function main() {
     const estRate = minerCfg.capRate || 4000;
     const isHighRate = estRate >= 4400;
 
-    const targetEscrow = Math.min(maxAvail, Number(randFloat(1.18, 1.58).toFixed(3)));
+    const escrowCap = estRate >= 6500 ? randFloat(1.34, 1.48) : randFloat(0.88, 0.98);
+    const targetEscrow = Math.min(maxAvail, Number(escrowCap.toFixed(3)));
     const maxFeeStr = '1.50';
     const isSweepStr = '0';
     const maxFlopStr = targetEscrow.toFixed(3);
